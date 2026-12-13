@@ -98,7 +98,7 @@
 <input type="file" id="cameraPlan" accept="image/*" capture="environment" class="cache">
 
 <script>
-const VERSION = "6.3";
+const VERSION = "7.0"; // 13/12/2026 : plus de partie audit (l'audit se fait dans l'appli Pathologies) ; il reste le descriptif amiante / plomb
 
 /* ---------- Où tourne l'appli ---------- */
 const IOS = /iPad|iPhone|iPod/.test(navigator.userAgent) || (navigator.platform === "MacIntel" && navigator.maxTouchPoints > 1);
@@ -147,7 +147,10 @@ const PIECES = ["Entrée","Séjour","Cuisine","Séjour/cuisine","Salon","Chambre
   "Comble","Garage","Cave","Local","Dépendance","Abri","Atelier",
   "Façade","Forgets","Conduits de fumée et raccordements","Regards","Parties extérieures"];
 
-/* ---------- Audit énergétique : types de maison, 10 points, pathologies, questions ---------- */
+/* ---------- Anciennes visites d'audit (faites avant le 13/12/2026) ----------
+   On ne commence plus d'audit ici : l'audit se fait dans l'appli Pathologies.
+   Ces listes ne servent plus qu'à relire et à envoyer les anciennes visites d'audit restées dans le téléphone,
+   avec les mêmes titres et le même texte d'envoi qu'avant. Rien n'est effacé. */
 const TYPES = [
   { c: "pierre", n: "Pierre", l: "maison ancienne en pierre", fiche: true },
   { c: "pise", n: "Pisé", l: "maison en pisé", fiche: true },
@@ -258,7 +261,6 @@ const estAudit = v => !!v && v.mission === "audit";
 const rempli = p => !!((p.texte || "").trim() || (p.photos || []).length);
 const repondu = r => !!(r && ((r.ch && r.ch.length) || (r.tx || "").trim()));
 const titrePoint = (pt, type) => (POINTS.indexOf(pt) + 1) + ". " + (pt.t[type] || pt.t.d);
-const aidePoint = (pt, type) => pt.a[type] || pt.a.d;
 // Nom affiché d'une rubrique : les points et les pathologies gardent toujours leur titre
 function nomDe(p, v) {
   if (p.genre === "dictee") return "Dictée de la visite";
@@ -269,14 +271,6 @@ function nomDe(p, v) {
 }
 function aideDe(p, v) {
   if (p.genre === "dictee") return "Dicte tout à la suite, en disant le nom de la pièce : « Dans le séjour, il y a… ». Claude range ensuite par pièce. Dis à quoi correspond chaque photo.";
-  if (p.genre === "point") { const pt = POINTS.find(x => x.c === p.cle); return pt ? "À dire : " + aidePoint(pt, v.typeMaison) + "." : ""; }
-  if (p.genre === "patho") {
-    const z = PATHOS.find(x => x.c === p.cle);
-    if (z && z.general) return "Dicte toutes les pathologies à la suite, sans choisir de zone : Claude les range ensuite par zone. Dis à quoi correspond chaque photo.";
-    return (z && z.a ? "À dire : " + z.a + ". " : "") + "2 à 4 photos, les plus parlantes.";
-  }
-  if (p.genre === "vrac") return "Dicte tout à la suite, sans ordre. Dis à quoi correspond chaque photo.";
-  if (p.genre === "general") { const g = GENERAUX.find(x => x.c === p.cle); return g ? g.a + " Dis à quoi correspond chaque photo." : ""; }
   return "";
 }
 
@@ -329,7 +323,7 @@ async function afficher(etat) {
   if (etat.e === "plan") return afficher(etat.parent || { e: "visites" });
   if (etat.e === "visite") return ecranVisite(etat.v);
   if (etat.e === "piece") return ecranPiece(etat.v, etat.p);
-  if (etat.e === "questions") return ecranQuestions(etat.v);
+  if (etat.e === "questions") return ecranVisite(etat.v); // ancien écran des questions de l'audit : il n'existe plus
   return ecranVisites();
 }
 async function retourParent() {
@@ -434,7 +428,6 @@ async function ecranVisites() {
     <input type="text" id="numDossier" placeholder="ex. 0211261163">
     <div class="ok" id="manque" style="color:var(--rouge)"></div>
     <button class="btn" id="creer">Commencer : amiante / plomb<span class="sous">une seule dictée, avec le plan lettré</span></button>
-    <button class="btn" id="creerAudit">Commencer : audit énergétique<span class="sous">sans pièces : travaux, travaux induits, pathologies</span></button>
     <div id="liste"></div>
     <div class="version">Version ${VERSION} - ${EN_LIGNE ? (estInstallee() ? "appli installée" : "page internet") : "fichier"}</div>`;
   majBandeau(); majInstall(); majHorsReseau(); verifierMaj();
@@ -457,22 +450,21 @@ async function ecranVisites() {
       : `${nbPlans ? nbPlans + " plan(s)" : "pas de plan"}, ${contenu}, ${nbPhotos} photo(s)`;
     const c = document.createElement("div");
     c.className = "carte";
-    c.innerHTML = `<div class="t">${esc(v.dossier)}${audit ? '<span class="etiq">Audit</span>' : '<span class="etiq ap">Amiante / plomb</span>'}</div>
+    c.innerHTML = `<div class="t">${esc(v.dossier)}${audit ? '<span class="etiq">Ancien audit</span>' : '<span class="etiq ap">Amiante / plomb</span>'}</div>
       <div class="s">${detail} - ${new Date(v.cree).toLocaleDateString("fr-FR")}${v.envoye ? " - envoyée" : ""}</div>`;
     c.onclick = () => aller({ e: "visite", v: v.id });
     liste.appendChild(c);
   }
-  const creer = async (mission) => {
+  // Une visite = amiante / plomb. Plus d'audit ici depuis la version 7 : l'audit se fait dans l'appli Pathologies.
+  const creer = async () => {
     const champ = document.getElementById("numDossier");
     const num = champ.value.trim();
     if (!num) { document.getElementById("manque").textContent = "Écris d'abord le numéro du dossier."; champ.focus(); return; }
     const v = { id: nouvelId(), dossier: num, cree: Date.now(), plans: [], pieces: [] };
-    if (mission === "audit") { v.mission = "audit"; v.questions = {}; v.dateVisite = isoDe(new Date()); }
     await ecrire("visites", v);
     aller({ e: "visite", v: v.id });
   };
-  document.getElementById("creer").onclick = () => creer("amiante");
-  document.getElementById("creerAudit").onclick = () => creer("audit");
+  document.getElementById("creer").onclick = creer;
   window.scrollTo(0, defilement.visites || 0);
 }
 
@@ -482,10 +474,10 @@ async function ecranVisite(id) {
   visite = await lire("visites", id);
   if (!visite) { poser({ e: "visites", n: 0 }, true); return ecranVisites(); }
   visite.plans = visite.plans || [];
-  titre.textContent = visite.dossier + (estAudit(visite) ? " - Audit" : " - Amiante / plomb");
+  titre.textContent = visite.dossier + (estAudit(visite) ? " - Ancien audit" : " - Amiante / plomb");
   retour.classList.remove("cache"); retour.onclick = retourParent;
   liberer(vue);
-  if (estAudit(visite)) rendreAudit(); else rendreAmiante();
+  if (estAudit(visite)) rendreAncienAudit(); else rendreAmiante();
   document.getElementById("camPlan").onclick = () => document.getElementById("cameraPlan").click();
   document.getElementById("ajPlan").onclick = () => document.getElementById("fichierPlan").click();
   document.getElementById("suppVisite").onclick = async () => {
@@ -565,135 +557,47 @@ function cartePiece(p) {
   return c;
 }
 
-/* Visite audit énergétique : type de maison, dictée libre, 10 points, pathologies, questions */
-function rendreAudit() {
+/* Ancienne visite d'audit (faite avant le 13/12/2026). On ne commence plus d'audit ici : l'audit se fait dans l'appli Pathologies.
+   La visite reste dans le téléphone, avec ses dictées, ses photos et ses réponses : on peut la relire, la compléter,
+   l'envoyer à Claude (même texte qu'avant) ou la supprimer. */
+function rendreAncienAudit() {
   const v = visite;
   v.questions = v.questions || {};
-  // Une rubrique libre de la version 6 qui porte le nom d'une case générale devient cette case
-  let reprise = false;
-  v.pieces.forEach(p => {
-    if (p.genre && p.genre !== "libre") return;
-    const g = GENERAUX.find(x => x.n === p.nom);
-    if (g && !v.pieces.some(q => q.genre === "general" && q.cle === g.c)) { p.genre = "general"; p.cle = g.c; reprise = true; }
-  });
-  if (reprise) ecrire("visites", v);
+  const type = TYPES.find(t => t.c === v.typeMaison);
+  const faites = v.pieces.filter(rempli);
+  const reponses = QUESTIONS.filter(q => q.c && repondu(v.questions[q.c]));
   vue.innerHTML = `
-    <label class="l">Type de maison</label>
-    <div class="grille puces" id="types"></div>
-    <div class="note" id="noteType"></div>
-    <label class="l">Date de la visite</label>
-    <input type="date" id="dateVisite" value="${esc(dateVisiteDe(v))}">
-    <div class="note" id="limite"></div>
-    <label class="l">Dictée générale</label>
-    <div class="note">Rien à choisir : une case par sujet, ou tout en vrac. Claude range ensuite.</div>
-    <div id="vrac"></div>
-    <div id="generales"></div>
-    <label class="l">Aides, si tu veux</label>
-    <details class="repli" id="secPoints">
-      <summary>Aide-mémoire : les 10 points à voir<span class="compte" id="nbPoints"></span></summary>
-      <div class="note" id="notePoints">Dix points pour ne rien oublier. Ce que tu ne dictes pas, Claude te le demandera.</div>
-      <div id="points"></div>
-    </details>
-    <details class="repli" id="secPathos">
-      <summary>Pathologies rangées par zone<span class="compte" id="nbPathos"></span></summary>
-      <div class="note">Seulement si tu préfères les ranger toi-même.</div>
-      <div id="pathos"></div>
-    </details>
-    <label class="l">Questions du dossier</label>
-    <div id="cQuestions"></div>
-    <label class="l">Tes rubriques</label>
-    <div class="note">Tu peux en créer autant que tu veux, avec le nom que tu veux.</div>
+    <div class="info"><b>Ancienne visite d'audit.</b> Les audits se font maintenant dans l'appli Pathologies. Celle-ci reste dans le téléphone : tu peux la relire, l'envoyer à Claude ou la supprimer.</div>
+    <div class="note">Visite du ${esc(dateFr(dateVisiteDe(v)))}${type ? " - " + esc(type.l) : ""}</div>
+    <label class="l">Ce qui a été relevé</label>
     <div id="pieces"></div>
-    <input type="text" id="autreNom" placeholder="Nom de ta rubrique">
-    <button class="btn sec" id="ajAutre">Ajouter cette rubrique</button>
-    <label class="l">Plan ou croquis (facultatif)</label>
+    <label class="l">Questions du dossier</label>
+    <div id="reponses"></div>
+    <label class="l">Plan ou croquis</label>
     <div id="infoPlan"></div>
     <div class="plans" id="plans"></div>
     <button class="btn sec" id="camPlan">Prendre le plan en photo</button>
     <button class="btn sec" id="ajPlan">Plan depuis la galerie</button>
     <button class="btn danger" id="suppVisite">Supprimer cette visite</button>`;
-  const zt = document.getElementById("types");
-  TYPES.forEach(t => {
-    const b = document.createElement("button");
-    b.textContent = t.n;
-    if (v.typeMaison === t.c) b.className = "sel";
-    b.onclick = async () => {
-      if (v.typeMaison === t.c) delete v.typeMaison; else v.typeMaison = t.c;
-      await ecrire("visites", v);
-      const y = window.scrollY;
-      await ecranVisite(v.id);
-      window.scrollTo(0, y);
-    };
-    zt.appendChild(b);
-  });
-  const typeChoisi = TYPES.find(t => t.c === v.typeMaison);
-  if (typeChoisi && !typeChoisi.fiche) document.getElementById("noteType").textContent = "Pas encore de fiche pour ce type de maison : les 10 points restent généraux.";
-  const champDate = document.getElementById("dateVisite");
-  const majLimite = () => {
-    const l = limiteRapport(dateVisiteDe(v));
-    document.getElementById("limite").textContent = l ? "Rapport à envoyer au client au plus tard le " + dateFr(l) + " (un mois après la visite)." : "";
-  };
-  majLimite();
-  champDate.onchange = async () => {
-    if (champDate.value) v.dateVisite = champDate.value; else champDate.value = dateVisiteDe(v);
-    await ecrire("visites", v);
-    majLimite();
-  };
-  const carteFixe = (zone, genre, cle, nom, aide) => {
-    const p = v.pieces.find(x => x.genre === genre && x.cle === cle);
-    const fait = !!p && rempli(p);
-    const c = document.createElement("div");
-    c.className = "carte mini" + (fait ? " fait" : "");
-    let etat = esc(aide);
-    if (fait) {
-      const debut = (p.texte || "").trim();
-      etat = (p.photos.length ? p.photos.length + " photo(s)" : "") + (p.photos.length && debut ? " - " : "") + esc(debut.slice(0, 70)) + (debut.length > 70 ? "…" : "");
-    }
-    c.innerHTML = `<div class="t">${esc(nom)}</div><div class="s">${etat}</div>`;
-    c.onclick = () => ouvrirFixe(genre, cle);
-    zone.appendChild(c);
-  };
-  carteFixe(document.getElementById("vrac"), "vrac", "vrac", "Tout en vrac", "Dicte tout à la suite, comme d'habitude. Claude fait le tri.");
-  const zg = document.getElementById("generales");
-  const pathoGenerale = PATHOS.find(z => z.general);
-  const general = c => { const g = GENERAUX.find(x => x.c === c); carteFixe(zg, "general", g.c, g.n, g.a); };
-  general("travaux"); general("induits");
-  carteFixe(zg, "patho", pathoGenerale.c, pathoGenerale.n, pathoGenerale.a);
-  general("commentaires");
-  const zp = document.getElementById("points");
-  POINTS.forEach(pt => carteFixe(zp, "point", pt.c, titrePoint(pt, v.typeMaison), aidePoint(pt, v.typeMaison)));
-  const nbPoints = POINTS.filter(pt => { const p = v.pieces.find(x => x.genre === "point" && x.cle === pt.c); return !!p && rempli(p); }).length;
-  const zz = document.getElementById("pathos");
-  const zones = PATHOS.filter(z => !z.general);
-  zones.forEach(z => carteFixe(zz, "patho", z.c, z.n, z.a || "Ce que tu constates"));
-  const nbZones = zones.filter(z => { const p = v.pieces.find(x => x.genre === "patho" && x.cle === z.c); return !!p && rempli(p); }).length;
-  document.getElementById("nbPoints").textContent = nbPoints + " sur 10";
-  document.getElementById("nbPathos").textContent = nbZones + " sur 9";
-  // Repliées au départ ; elles restent comme il les a laissées, et s'ouvrent seules s'il y a déjà dicté
-  [["secPoints", nbPoints], ["secPathos", nbZones]].forEach(([id, nb]) => {
-    const d = document.getElementById(id), cle = v.id + ":" + id;
-    d.open = cle in replis ? replis[cle] : nb > 0;
-    d.ontoggle = () => { replis[cle] = d.open; };
-  });
-  const nbQ = QUESTIONS.filter(q => q.c).length;
-  const nbR = QUESTIONS.filter(q => q.c && repondu(v.questions[q.c])).length;
-  const cq = document.createElement("div");
-  cq.className = "carte mini" + (nbR ? " fait" : "");
-  cq.innerHTML = `<div class="t">Répondre aux questions</div><div class="s">${nbR} réponse(s) sur ${nbQ} - trappe, isolant, plomberie, valeur vénale, documents…</div>`;
-  cq.onclick = () => aller({ e: "questions", v: v.id });
-  document.getElementById("cQuestions").appendChild(cq);
   const lp = document.getElementById("pieces");
-  v.pieces.filter(p => !p.genre || p.genre === "libre").forEach(p => lp.appendChild(cartePiece(p)));
-  const ouvrirLibre = nom => {
-    const deja = v.pieces.find(p => (!p.genre || p.genre === "libre") && p.nom === nom);
-    if (deja) aller({ e: "piece", v: v.id, p: deja.id }); else ajouterPiece(nom, "libre");
-  };
-  document.getElementById("ajAutre").onclick = () => {
-    const n = document.getElementById("autreNom").value.trim();
-    if (n) ouvrirLibre(n);
-  };
+  if (!faites.length) lp.innerHTML = `<div class="note">Rien de dicté dans cette visite.</div>`;
+  faites.forEach(p => {
+    const c = document.createElement("div");
+    c.className = "carte mini fait";
+    const debut = (p.texte || "").trim();
+    c.innerHTML = `<div class="t">${esc(nomDe(p, v))}</div><div class="s">${p.photos.length ? p.photos.length + " photo(s)" : ""}${p.photos.length && debut ? " - " : ""}${esc(debut.slice(0, 70))}${debut.length > 70 ? "…" : ""}</div>`;
+    c.onclick = () => aller({ e: "piece", v: v.id, p: p.id });
+    lp.appendChild(c);
+  });
+  document.getElementById("reponses").innerHTML = reponses.length
+    ? reponses.map(q => {
+        const r = v.questions[q.c], parts = (r.ch || []).slice();
+        if ((r.tx || "").trim()) parts.push(r.tx.trim());
+        return `<div class="note"><b>${esc(q.q)} :</b> ${esc(parts.join(", "))}</div>`;
+      }).join("")
+    : `<div class="note">Aucune réponse enregistrée.</div>`;
 }
-// Ouvre un point, une pathologie ou la dictée en vrac (créé à la première ouverture)
+// Ouvre la dictée de la visite (créée à la première ouverture)
 async function ouvrirFixe(genre, cle, remplacer) {
   const v = visite;
   let p = v.pieces.find(x => x.genre === genre && x.cle === cle);
@@ -769,8 +673,8 @@ const ajouterPlans = (e) => {
       const id = nouvelId();
       await ecrire("photos", { id, blob, mini });
       v.plans.push({ id, nom: "Plan " + (v.plans.length + 1) });
+      await ecrire("visites", v); // enregistré après chaque plan, pour ne jamais laisser un plan rangé sans sa visite
     }
-    await ecrire("visites", v);
     if (visite === v) afficherPlans();
   });
 };
@@ -827,9 +731,7 @@ async function ecranPiece(vid, pid) {
   const dicteeSeule = pc.genre === "dictee"; // la dictée unique d'une visite amiante / plomb
   const fixe = dicteeSeule || (audit && (pc.genre === "point" || pc.genre === "patho" || pc.genre === "vrac" || pc.genre === "general"));
   const nomAffiche = () => fixe ? nomDe(pc, v) : pc.nom;
-  const aide = fixe ? aideDe(pc, v) : "";
-  const rang = pc.genre === "point" ? POINTS.findIndex(x => x.c === pc.cle) : -1;
-  const pointSuivant = fixe && rang >= 0 && rang < POINTS.length - 1 ? POINTS[rang + 1] : null;
+  const aide = dicteeSeule ? aideDe(pc, v) : "";
   titre.textContent = v.dossier + " - " + nomAffiche();
   retour.classList.remove("cache"); retour.onclick = retourParent;
   barre.classList.add("cache");
@@ -848,8 +750,7 @@ async function ecranPiece(vid, pid) {
     <button class="btn sec" id="camPhoto">Prendre une photo</button>
     <button class="btn sec" id="ajPhoto">Photos depuis la galerie</button>
     <div class="photos" id="photos"></div>
-    ${pointSuivant ? `<button class="btn" id="suivant">Point suivant : ${esc(titrePoint(pointSuivant, v.typeMaison))}</button>` : ""}
-    <button class="btn${pointSuivant ? " sec" : ""}" id="fini">${pointSuivant ? "Revenir à la liste" : (audit || dicteeSeule ? "Terminé" : "Pièce terminée")}</button>
+    <button class="btn" id="fini">${audit || dicteeSeule ? "Terminé" : "Pièce terminée"}</button>
     <button class="btn danger" id="suppPiece">${dicteeSeule ? "Vider la dictée" : (fixe ? "Vider cette rubrique" : (audit ? "Supprimer cette rubrique" : "Supprimer cette pièce"))}</button>`;
   const ta = document.getElementById("texte");
   const sauve = document.getElementById("sauve");
@@ -869,11 +770,6 @@ async function ecranPiece(vid, pid) {
   };
   if (champNom) champNom.onchange = async () => { await enregistrer(); titre.textContent = v.dossier + " - " + pc.nom; };
   document.getElementById("fini").onclick = retourParent;
-  if (pointSuivant) document.getElementById("suivant").onclick = async () => {
-    await enregistrer();
-    sauverEnCours = null;
-    ouvrirFixe("point", pointSuivant.c, true);
-  };
   if (aPlan) document.getElementById("voirPlan").onclick = async () => { await enregistrer(); voirPlans(v.plans[0].id); };
   document.getElementById("camPhoto").onclick = async () => { await enregistrer(); document.getElementById("cameraPhoto").click(); };
   document.getElementById("ajPhoto").onclick = async () => { await enregistrer(); document.getElementById("fichier").click(); };
@@ -946,8 +842,9 @@ const ajouterPhotos = (e) => {
       const id = nouvelId();
       await ecrire("photos", { id, blob, mini });
       pc.photos.push(id);
+      // La visite est enregistrée après chaque photo : si l'appli est coupée au milieu d'une série, les photos déjà rangées restent rattachées
+      await ecrire("visites", v);
     }
-    await ecrire("visites", v);
     if (piece !== pc) return;
     afficherPhotos();
     const s = document.getElementById("sauve");
@@ -956,79 +853,6 @@ const ajouterPhotos = (e) => {
 };
 document.getElementById("fichier").onchange = ajouterPhotos;
 document.getElementById("cameraPhoto").onchange = ajouterPhotos;
-
-/* ---------- Audit : écran des questions du dossier ---------- */
-async function ecranQuestions(vid) {
-  piece = null;
-  visite = await lire("visites", vid);
-  if (!visite) { poser({ e: "visites", n: 0 }, true); return ecranVisites(); }
-  if (!estAudit(visite)) { poser({ e: "visite", v: vid, n: 0 }, true); return ecranVisite(vid); }
-  const v = visite;
-  v.questions = v.questions || {};
-  titre.textContent = v.dossier + " - Questions";
-  retour.classList.remove("cache"); retour.onclick = retourParent;
-  barre.classList.add("cache");
-  liberer(vue);
-  vue.innerHTML = `
-    <div class="info">Touche les réponses. Rien n'est obligatoire : ce qui reste vide, Claude te le demandera.</div>
-    <div id="qs"></div>
-    <div class="ok" id="sauve"></div>
-    <button class="btn" id="fini">Terminé</button>`;
-  const qs = document.getElementById("qs");
-  const sauve = document.getElementById("sauve");
-  let attente;
-  const enregistrer = async () => {
-    clearTimeout(attente);
-    await ecrire("visites", v);
-    sauve.textContent = "Enregistré dans le téléphone";
-  };
-  sauverEnCours = enregistrer;
-  for (const q of QUESTIONS) {
-    if (q.g) {
-      const h = document.createElement("label");
-      h.className = "l"; h.textContent = q.g;
-      qs.appendChild(h);
-      continue;
-    }
-    const r = v.questions[q.c] = v.questions[q.c] || { ch: [], tx: "" };
-    r.ch = r.ch || [];
-    const d = document.createElement("div");
-    d.className = "carte q"; d.dataset.q = q.c;
-    d.innerHTML = `<div class="t">${esc(q.q)}</div>`;
-    if (q.ch) {
-      const g = document.createElement("div");
-      g.className = "grille puces";
-      q.ch.forEach(choix => {
-        const b = document.createElement("button");
-        b.textContent = choix;
-        if (r.ch.includes(choix)) b.className = "sel";
-        b.onclick = () => {
-          if (r.ch.includes(choix)) r.ch = r.ch.filter(x => x !== choix);
-          else if (!q.multi) r.ch = [choix];
-          else r.ch = choix === "Aucun" ? ["Aucun"] : r.ch.filter(x => x !== "Aucun").concat(choix);
-          g.querySelectorAll("button").forEach(x => x.classList.toggle("sel", r.ch.includes(x.textContent)));
-          enregistrer();
-        };
-        g.appendChild(b);
-      });
-      d.appendChild(g);
-    }
-    if (q.tx) {
-      const champ = document.createElement(q.long ? "textarea" : "input");
-      if (!q.long) champ.type = "text";
-      champ.placeholder = q.tx; champ.value = r.tx || "";
-      champ.oninput = () => {
-        r.tx = champ.value;
-        sauve.textContent = ""; clearTimeout(attente);
-        attente = setTimeout(() => { if (document.body.contains(champ)) enregistrer(); }, 600);
-      };
-      d.appendChild(champ);
-    }
-    qs.appendChild(d);
-  }
-  document.getElementById("fini").onclick = retourParent;
-  window.scrollTo(0, 0);
-}
 
 /* ---------- Envoi à Claude ---------- */
 const nomFichier = s => s.normalize("NFD").replace(/[̀-ͯ]/g, "").replace(/[^A-Za-z0-9]+/g, "_").replace(/^_|_$/g, "");

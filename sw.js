@@ -1,13 +1,15 @@
 /* Garde l'appli dans le téléphone pour l'ouvrir sans réseau, et la met à jour quand il y a du réseau */
-const CACHE = "visite-hors-reseau-1";
+const CACHE = "visite-hors-reseau-2";
 const FICHIERS = ["./", "index.html", "manifest.webmanifest", "icon-192.png", "icon-512.png", "icon-maskable-512.png", "apple-touch-icon.png"];
 
 self.addEventListener("install", e => {
   e.waitUntil(caches.open(CACHE).then(c => c.addAll(FICHIERS)).then(() => self.skipWaiting()));
 });
+/* Ne supprime que les anciennes copies de cette appli : les autres applis du site (Pathologies, Devis, Tournée…) gardent les leurs.
+   Avant le 13/12/2026, cette ligne effaçait la copie hors réseau de toutes les autres applis du site. */
 self.addEventListener("activate", e => {
   e.waitUntil(caches.keys()
-    .then(ks => Promise.all(ks.filter(k => k !== CACHE).map(k => caches.delete(k))))
+    .then(ks => Promise.all(ks.filter(k => k.indexOf("visite-hors-reseau-") === 0 && k !== CACHE).map(k => caches.delete(k))))
     .then(() => self.clients.claim()));
 });
 
