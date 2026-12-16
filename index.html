@@ -79,6 +79,15 @@
   #visionneuse .zone img { display:block; width:100%; margin:0 0 12px; background:#fff; }
   #visionneuse .zone.zoom img { width:250%; max-width:none; }
   #visionneuse .nom { color:#ddd; font-size:14px; padding:6px 12px; }
+  .veille { background:#fdecea; border:1px solid #f1b0aa; border-radius:10px; padding:10px 12px; font-size:14px; margin:10px 0; }
+  .veille .btn { margin:8px 0 2px; }
+  .veille input[type=text] { margin-top:8px; }
+  .secu { color:#5b636e; font-size:13px; min-height:16px; margin:2px 0; }
+  .secu.bon { color:var(--vert); font-weight:600; }
+  .secu.souci { color:var(--rouge); }
+  a.lien { color:var(--vert); font-size:14px; display:inline-block; margin:6px 0; }
+  #toast { position:fixed; left:12px; right:12px; bottom:calc(100px + env(safe-area-inset-bottom, 0px)); background:#1d2228; color:#fff; border-radius:10px; padding:10px 12px; font-size:14px; z-index:30; text-align:center; }
+  #toast.cache { display:none; }
 </style>
 </head>
 <body>
@@ -96,9 +105,11 @@
 <input type="file" id="fichierPlan" accept="image/*" multiple class="cache">
 <input type="file" id="cameraPhoto" accept="image/*" capture="environment" class="cache">
 <input type="file" id="cameraPlan" accept="image/*" capture="environment" class="cache">
+<input type="file" id="zipIn" accept=".zip,application/zip,application/x-zip-compressed" multiple class="cache">
+<div id="toast" class="cache" role="status"></div>
 
 <script>
-const VERSION = "7.0"; // 13/12/2026 : plus de partie audit (l'audit se fait dans l'appli Pathologies) ; il reste le descriptif amiante / plomb
+const VERSION = "8.0"; // 16/12/2026 : sécurités pour ne plus rien perdre (copie de secours, sauvegarde zip toute seule, envoi au Drive) ; le reste ne change pas
 
 /* ---------- Où tourne l'appli ---------- */
 const IOS = /iPad|iPhone|iPod/.test(navigator.userAgent) || (navigator.platform === "MacIntel" && navigator.maxTouchPoints > 1);
@@ -128,6 +139,7 @@ function tx(store, mode, fn) {
     const res = fn(s);
     t.oncomplete = () => ok(res && res.result !== undefined ? res.result : undefined);
     t.onerror = () => ko(t.error);
+    t.onabort = () => ko(t.error); // enregistrement refusé par le téléphone (plus de place…) : on le sait, au lieu d'attendre sans fin
   });
 }
 const lireTout = (store) => new Promise((ok, ko) => {
@@ -138,8 +150,25 @@ const lire = (store, id) => new Promise((ok, ko) => {
   const r = db.transaction(store).objectStore(store).get(id);
   r.onsuccess = () => ok(r.result); r.onerror = () => ko(r.error);
 });
-const ecrire = (store, obj) => tx(store, "readwrite", s => s.put(obj));
-const effacer = (store, id) => tx(store, "readwrite", s => s.delete(id));
+const ecrireBrut = (store, obj) => tx(store, "readwrite", s => s.put(obj));
+const effacerBrut = (store, id) => tx(store, "readwrite", s => s.delete(id));
+/* Version 8 : chaque enregistrement d'une visite porte un numéro qui monte (rev) et part aussi dans la copie de secours.
+   Tout le reste de l'appli continue d'appeler ecrire() et effacer() comme avant. */
+function ecrire(store, obj) {
+  if (store !== "visites") return ecrireBrut(store, obj);
+  // un enregistrement qui ne change rien (même contenu que la copie de secours) garde son numéro : pas de sauvegarde ni d'envoi pour rien
+  let pareil = false;
+  try { pareil = !!obj.rev && lsLire(PC + obj.id) === JSON.stringify(obj); } catch (e) {}
+  if (!pareil) { obj.rev = (obj.rev || 0) + 1; obj.maj = Date.now(); doubler(obj); }
+  // si le téléphone a fermé la base entre-temps, elle est rouverte et l'enregistrement est refait une fois
+  const p = ecrireBrut("visites", obj).catch(() => ouvrirBase().then(() => ecrireBrut("visites", obj)));
+  p.then(() => { basePanne = false; apresEcriture(); }, () => { basePanne = true; majSecurite(); });
+  return p;
+}
+function effacer(store, id) {
+  if (store === "visites") oublier(id);
+  return effacerBrut(store, id);
+}
 const nouvelId = () => Date.now().toString(36) + Math.random().toString(36).slice(2, 7);
 
 /* ---------- Amiante / plomb : noms de pièces habituels ---------- */
@@ -284,7 +313,17 @@ let visite = null, piece = null;
 let sauverEnCours = null; // sauvegarde de la dictée de l'écran ouvert
 // Photos en cours d'enregistrement : on attend qu'elles soient rangées avant de changer d'écran, sinon elles se perdraient
 let travail = Promise.resolve();
-function aLaFile(fn) { travail = travail.then(fn, fn).catch(() => {}); return travail; }
+function aLaFile(fn) {
+  // Version 8 : si le téléphone refuse d'enregistrer une photo (plus de place…), l'appli le dit au lieu de rester muette
+  travail = travail.then(fn, fn).catch(() => {
+    try {
+      const s = document.getElementById("sauve");
+      if (s && /Enregistrement des photos/.test(s.textContent)) s.textContent = "";
+      toast("Le téléphone n'a pas pu enregistrer une photo : libère de la place, puis reprends-la.", 9000);
+    } catch (e) {}
+  });
+  return travail;
+}
 const esc = s => (s || "").replace(/[&<>"]/g, c => ({ "&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;" }[c]));
 const echapRegex = s => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 // Libère la mémoire des images affichées avant de les remplacer
@@ -408,7 +447,9 @@ function majHorsReseau() {
 if (EN_LIGNE && "serviceWorker" in navigator) {
   navigator.serviceWorker.register("sw.js").catch(() => {});
   navigator.serviceWorker.addEventListener("message", e => {
-    if (e.data && e.data.type === "maj") { majPrete = true; majBandeau(); }
+    // Version 8 : le bandeau ne s'affiche que si la copie gardée dans le téléphone est vraiment une autre version
+    // (avant, un message en retard pouvait le réafficher juste après une mise à jour)
+    if (e.data && e.data.type === "maj") verifierMaj();
   });
   setTimeout(verifierMaj, 5000);
 }
@@ -421,7 +462,8 @@ async function ecranVisites() {
   liberer(vue);
   vue.innerHTML = `
     <div id="maj"></div>
-    <div class="info">Enregistrement dans le téléphone : OK. Tout reste dans le téléphone, même sans réseau. Quand tu retrouves du réseau, ouvre la visite et appuie sur « Envoyer à Claude ».<span id="horsReseau"></span></div>
+    <div id="veille"></div>
+    <div class="info">Enregistrement dans le téléphone : OK, au fur et à mesure, même sans réseau. <span id="infoSecu"></span> Pour traiter une visite : ouvre-la et appuie sur « Envoyer à Claude ».<span id="horsReseau"></span></div>
     <div id="install"></div>
     ${IOS ? "" : `<label class="carte" style="display:flex;gap:12px;align-items:center;font-size:15px"><input type="checkbox" id="copie" style="width:24px;height:24px;flex:none"> Copier aussi chaque photo prise avec l'appli dans le téléphone (dossier Téléchargements)</label>`}
     <label class="l">Nouvelle visite : numéro de dossier ou nom</label>
@@ -429,8 +471,10 @@ async function ecranVisites() {
     <div class="ok" id="manque" style="color:var(--rouge)"></div>
     <button class="btn" id="creer">Commencer : amiante / plomb<span class="sous">une seule dictée, avec le plan lettré</span></button>
     <div id="liste"></div>
+    <button class="btn sec" id="reprendre">Reprendre une sauvegarde<span class="sous">les fichiers « Visite … sauvegarde … .zip » du dossier Téléchargements</span></button>
     <div class="version">Version ${VERSION} - ${EN_LIGNE ? (estInstallee() ? "appli installée" : "page internet") : "fichier"}</div>`;
-  majBandeau(); majInstall(); majHorsReseau(); verifierMaj();
+  majBandeau(); majInstall(); majHorsReseau(); verifierMaj(); majSecurite();
+  document.getElementById("reprendre").onclick = () => document.getElementById("zipIn").click();
   const caseCopie = document.getElementById("copie");
   if (caseCopie) {
     caseCopie.checked = copieActive();
@@ -451,7 +495,7 @@ async function ecranVisites() {
     const c = document.createElement("div");
     c.className = "carte";
     c.innerHTML = `<div class="t">${esc(v.dossier)}${audit ? '<span class="etiq">Ancien audit</span>' : '<span class="etiq ap">Amiante / plomb</span>'}</div>
-      <div class="s">${detail} - ${new Date(v.cree).toLocaleDateString("fr-FR")}${v.envoye ? " - envoyée" : ""}</div>`;
+      <div class="s">${detail} - ${new Date(v.cree).toLocaleDateString("fr-FR")}${v.envoye ? " - envoyée" : ""}${esc(suffixeSecu(v))}</div>`;
     c.onclick = () => aller({ e: "visite", v: v.id });
     liste.appendChild(c);
   }
@@ -488,8 +532,10 @@ async function ecranVisite(id) {
     retourParent();
   };
   barre.classList.remove("cache");
-  barre.innerHTML = `<button class="btn" id="envoyer">Envoyer à Claude</button><div class="ok" id="etatEnvoi"></div><div id="suiteEnvoi"></div>`;
+  barre.innerHTML = `<div class="secu" id="etatSecu"></div><button class="btn" id="envoyer">Envoyer à Claude</button><div class="ok" id="etatEnvoi"></div><div id="suiteEnvoi"></div>`;
   document.getElementById("envoyer").onclick = envoyer;
+  document.getElementById("sauver").onclick = () => sauvegarder(visite.id, false, true);
+  majSecurite();
   await afficherPlans();
   const ici = etatActuel();
   if (ici.e === "visite" && ici.v === id) window.scrollTo(0, defilement["v:" + id] || 0);
@@ -527,6 +573,8 @@ function rendreAmiante() {
         <div id="pieces"></div>
       </div>
     </details>
+    <div id="lienDrive"></div>
+    <button class="btn sec" id="sauver">Sauvegarder dans le téléphone<span class="sous">toute la visite dans un fichier zip, dossier Téléchargements</span></button>
     <button class="btn danger" id="suppVisite">Supprimer cette visite</button>`;
   document.getElementById("dicter").onclick = () => ouvrirFixe("dictee", "dictee");
   const choix = document.getElementById("choix");
@@ -578,6 +626,8 @@ function rendreAncienAudit() {
     <div class="plans" id="plans"></div>
     <button class="btn sec" id="camPlan">Prendre le plan en photo</button>
     <button class="btn sec" id="ajPlan">Plan depuis la galerie</button>
+    <div id="lienDrive"></div>
+    <button class="btn sec" id="sauver">Sauvegarder dans le téléphone<span class="sous">toute la visite dans un fichier zip, dossier Téléchargements</span></button>
     <button class="btn danger" id="suppVisite">Supprimer cette visite</button>`;
   const lp = document.getElementById("pieces");
   if (!faites.length) lp.innerHTML = `<div class="note">Rien de dicté dans cette visite.</div>`;
@@ -747,6 +797,7 @@ async function ecranPiece(vid, pid) {
     <label class="l">Dictée (micro du clavier)</label>
     <textarea id="texte" placeholder="${audit ? "Appuie sur le micro du clavier et dicte comme d'habitude" : (dicteeSeule ? "Appuie sur le micro du clavier et dicte : « Dans le séjour, il y a… »" : "Appuie sur le micro du clavier et dicte comme d'habitude, avec les lettres des murs")}">${esc(pc.texte)}</textarea>
     <div class="ok" id="sauve"></div>
+    <div class="secu" id="etatSecu"></div>
     <button class="btn sec" id="camPhoto">Prendre une photo</button>
     <button class="btn sec" id="ajPhoto">Photos depuis la galerie</button>
     <div class="photos" id="photos"></div>
@@ -769,7 +820,8 @@ async function ecranPiece(vid, pid) {
     minuterie = setTimeout(() => { if (document.body.contains(ta)) enregistrer(); }, 600);
   };
   if (champNom) champNom.onchange = async () => { await enregistrer(); titre.textContent = v.dossier + " - " + pc.nom; };
-  document.getElementById("fini").onclick = retourParent;
+  // « Terminé » : retour à la visite, et une sauvegarde part dans Téléchargements si la visite n'est pas déjà entière dans le Drive
+  document.getElementById("fini").onclick = () => { retourParent(); pointSauvegarde(v.id); };
   if (aPlan) document.getElementById("voirPlan").onclick = async () => { await enregistrer(); voirPlans(v.plans[0].id); };
   document.getElementById("camPhoto").onclick = async () => { await enregistrer(); document.getElementById("cameraPhoto").click(); };
   document.getElementById("ajPhoto").onclick = async () => { await enregistrer(); document.getElementById("fichier").click(); };
@@ -785,6 +837,7 @@ async function ecranPiece(vid, pid) {
     retourParent();
   };
   window.scrollTo(0, 0);
+  majSecurite();
   afficherPhotos();
 }
 
@@ -860,20 +913,25 @@ function nomsUniques() {
   const pris = new Set();
   return n => { const base = n.replace(/\.jpg$/, ""); let r = n, k = 2; while (pris.has(r)) r = `${base}_${k++}.jpg`; pris.add(r); return r; };
 }
+/* Version 8 : le même texte et les mêmes noms de photos servent aussi à la sauvegarde zip et à l'envoi au Drive.
+   v : la visite (par défaut celle de l'écran) ; liste : si elle est donnée, reçoit chaque photo { id, nom, blob, plan } ;
+   lirePhoto : comment lire une photo (par défaut dans le téléphone ; une photo rendue sans « blob » est nommée mais pas jointe). */
+const lirePhotoTel = id => lire("photos", id);
 // Visite amiante / plomb
-async function preparer() {
-  let texte = `Visite dossier ${visite.dossier}\n(dictée prise hors réseau)\n`;
+async function preparer(v = visite, liste = null, lirePhoto = lirePhotoTel) {
+  let texte = `Visite dossier ${v.dossier}\n(dictée prise hors réseau)\n`;
   const fichiers = [];
   const unique = nomsUniques();
-  const plans = visite.plans || [];
+  const plans = v.plans || [];
   if (plans.length) {
     const noms = [];
     let i = 1;
     for (const pl of plans) {
-      const ph = await lire("photos", pl.id);
+      const ph = await lirePhoto(pl.id);
       if (!ph) continue;
-      const n = unique(`${nomFichier(visite.dossier)}_PLAN_${i++}_${nomFichier(pl.nom)}.jpg`);
-      fichiers.push(new File([ph.blob], n, { type: "image/jpeg" }));
+      const n = unique(`${nomFichier(v.dossier)}_PLAN_${i++}_${nomFichier(pl.nom)}.jpg`);
+      if (ph.blob) fichiers.push(new File([ph.blob], n, { type: "image/jpeg" }));
+      if (liste) liste.push({ id: pl.id, nom: n, blob: ph.blob || null, plan: true });
       noms.push(`${pl.nom} : ${n}`);
     }
     texte += `\nPlan lettré :\n${noms.join("\n")}\n`;
@@ -884,22 +942,23 @@ async function preparer() {
     const noms = [];
     let i = 1;
     for (const phId of p.photos) {
-      const ph = await lire("photos", phId);
+      const ph = await lirePhoto(phId);
       if (!ph) continue;
-      const n = unique(`${nomFichier(visite.dossier)}_${nomFichier(nom)}_${i++}.jpg`);
-      fichiers.push(new File([ph.blob], n, { type: "image/jpeg" }));
+      const n = unique(`${nomFichier(v.dossier)}_${nomFichier(nom)}_${i++}.jpg`);
+      if (ph.blob) fichiers.push(new File([ph.blob], n, { type: "image/jpeg" }));
+      if (liste) liste.push({ id: phId, nom: n, blob: ph.blob || null, plan: false });
       noms.push(n);
     }
     return noms;
   };
   // La dictée unique : toutes les pièces à la suite, c'est Claude qui les sépare
-  const dictee = visite.pieces.find(p => p.genre === "dictee");
+  const dictee = v.pieces.find(p => p.genre === "dictee");
   if (dictee && rempli(dictee)) {
     texte += `\n=== Dictée de la visite (toutes les pièces à la suite, à ranger par pièce) ===\n${(dictee.texte || "").trim() || "(pas de dictée, seulement des photos)"}\n`;
     const noms = await photosDe(dictee, "Dictée");
     if (noms.length) texte += `Photos : ${noms.join(", ")}\n`;
   }
-  for (const p of visite.pieces) {
+  for (const p of v.pieces) {
     if (p.genre === "dictee") continue;
     texte += `\n=== ${p.nom} ===\n${(p.texte || "").trim() || "(pas de dictée)"}\n`;
     const noms = await photosDe(p, p.nom);
@@ -908,8 +967,7 @@ async function preparer() {
   return { texte, fichiers };
 }
 // Visite audit énergétique
-async function preparerAudit() {
-  const v = visite;
+async function preparerAudit(v = visite, liste = null, lirePhoto = lirePhotoTel) {
   const prefixe = nomFichier(v.dossier) + "_AUDIT";
   const type = TYPES.find(t => t.c === v.typeMaison);
   const jour = dateVisiteDe(v);
@@ -923,10 +981,11 @@ async function preparerAudit() {
     const noms = [];
     let i = 1;
     for (const pl of plans) {
-      const ph = await lire("photos", pl.id);
+      const ph = await lirePhoto(pl.id);
       if (!ph) continue;
       const n = unique(`${prefixe}_PLAN_${i++}_${nomFichier(pl.nom)}.jpg`);
-      fichiers.push(new File([ph.blob], n, { type: "image/jpeg" }));
+      if (ph.blob) fichiers.push(new File([ph.blob], n, { type: "image/jpeg" }));
+      if (liste) liste.push({ id: pl.id, nom: n, blob: ph.blob || null, plan: true });
       noms.push(`${pl.nom} : ${n}`);
     }
     texte += `\nPlan ou croquis :\n${noms.join("\n")}\n`;
@@ -939,10 +998,11 @@ async function preparerAudit() {
     const noms = [];
     let i = 1;
     for (const phId of p.photos) {
-      const ph = await lire("photos", phId);
+      const ph = await lirePhoto(phId);
       if (!ph) continue;
       const n = unique(`${prefixe}_${nomFichier(nom)}_${i++}.jpg`);
-      fichiers.push(new File([ph.blob], n, { type: "image/jpeg" }));
+      if (ph.blob) fichiers.push(new File([ph.blob], n, { type: "image/jpeg" }));
+      if (liste) liste.push({ id: phId, nom: n, blob: ph.blob || null, plan: false });
       noms.push(n);
     }
     if (noms.length) bloc += `Photos : ${noms.join(", ")}\n`;
@@ -1061,9 +1121,586 @@ async function envoyer() {
   await secours();
 }
 
+/* ---------- Sécurités (version 8) : ne plus rien perdre ----------
+   1. Copie de secours : le texte de chaque visite est aussi gardé à part dans le téléphone, hors de la base des visites.
+      Au démarrage, une visite qui manque dans la base est reprise de la copie ; le numéro d'enregistrement le plus grand gagne.
+   2. Sauvegarde zip dans Téléchargements, hors de la mémoire de l'appli : toute seule toutes les 10 minutes s'il y a du nouveau
+      (sans réseau, sans Drive ou Drive en erreur), à « Terminé », et avec le bouton « Sauvegarder dans le téléphone ».
+      « Reprendre une sauvegarde » remet la visite dans l'appli, sans jamais rien écraser.
+   3. Envoi au Drive, tout seul dès qu'il y a du réseau : même script Google et même activation que l'appli Pathologies
+      (les deux applis sont à la même adresse : l'activation faite dans l'une sert à l'autre). Dans le Drive, dossier « Pathologies audit »,
+      un dossier par visite « AAAA-MM-JJ Amiante-plomb <dossier> » : Relevé.txt (le texte de « Envoyer à Claude »), le plan et les photos.
+   La sauvegarde et l'envoi ne modifient jamais une visite : ils la lisent, et notent à part où ils en sont (« vi_e_<id> »). */
+const PC = "vi_c_", PE = "vi_e_", JOUR = 86400000;
+let pret = false, coffrePanne = false, basePanne = false, protege = null, libre = null, noteReprise = "";
+const retrouvees = [];
+const lsLire = k => { try { return localStorage.getItem(k); } catch (e) { return null; } };
+const lsCles = pref => { const out = []; try { for (let i = 0; i < localStorage.length; i++) { const k = localStorage.key(i); if (k && k.indexOf(pref) === 0) out.push(k); } } catch (e) {} return out; };
+const aContenu = v => !!v && ((v.plans || []).length > 0 || (v.pieces || []).some(rempli));
+const aProteger = v => !!v && !!v.rev && aContenu(v);   // une visite enregistrée depuis la version 8, avec quelque chose dedans
+const refsDe = v => { const out = []; (v.plans || []).forEach(pl => out.push({ id: pl.id, plan: true })); (v.pieces || []).forEach(p => (p.photos || []).forEach(id => out.push({ id, plan: false }))); return out; };
+const hm = t => { const d = new Date(t); return d.getHours() + " h " + z2(d.getMinutes()); };
+const mo = n => n >= 1e9 ? (n / 1e9).toFixed(1).replace(".", ",") + " Go" : Math.round(n / 1e6) + " Mo";
+let toastT = null;
+function toast(t, ms) {
+  const el = document.getElementById("toast");
+  if (!el) return;
+  el.textContent = t; el.classList.remove("cache");
+  clearTimeout(toastT); toastT = setTimeout(() => el.classList.add("cache"), ms || 3000);
+}
+
+/* --- 1. Copie de secours du texte des visites (les photos n'y sont pas : elles sont dans le zip et dans le Drive) --- */
+const BUDGET_COFFRE = 600000;
+function doubler(v) {
+  let s; try { s = JSON.stringify(v); } catch (e) { return; }
+  try { localStorage.setItem(PC + v.id, s); coffrePanne = false; }
+  catch (e) {
+    menageCoffre(v.id, true);
+    try { localStorage.setItem(PC + v.id, s); coffrePanne = false; } catch (e2) { coffrePanne = true; }
+  }
+}
+function oublier(id) {
+  try { localStorage.removeItem(PC + id); localStorage.removeItem(PE + id); } catch (e) {}
+  delete etats[id]; delete aSauverDepuis[id];
+}
+// La copie de secours reste petite : les visites de plus de 60 jours en sortent, puis les plus anciennes s'il n'y a plus de place
+function menageCoffre(garder, fort) {
+  const l = lsCles(PC).map(k => { const s = lsLire(k) || "", m = /"maj":(\d+)/.exec(s) || /"cree":(\d+)/.exec(s); return { k, n: s.length, maj: m ? +m[1] : 0 }; }).sort((a, b) => a.maj - b.maj);
+  let total = l.reduce((a, x) => a + x.n, 0);
+  const now = Date.now();
+  for (const x of l) {
+    if (x.k === PC + garder) continue;
+    const vieux = now - x.maj > 60 * JOUR, recent = now - x.maj < 2 * JOUR;
+    const trop = fort ? total > BUDGET_COFFRE / 2 : total > BUDGET_COFFRE;
+    if (vieux || (trop && !recent)) { try { localStorage.removeItem(x.k); } catch (e) {} total -= x.n; }
+  }
+}
+// Au démarrage : la base des visites et la copie de secours sont comparées, visite par visite
+async function rapprocher() {
+  for (const k of lsCles(PC)) {
+    let m = null; try { m = JSON.parse(lsLire(k)); } catch (e) {}
+    if (!m || typeof m.id !== "string" || k !== PC + m.id || !Array.isArray(m.pieces)) continue;
+    let ici; try { ici = await lire("visites", m.id); } catch (e) { continue; }
+    if (!ici) { try { await ecrireBrut("visites", m); retrouvees.push(m.dossier || "visite"); } catch (e) {} }
+    else if ((m.rev || 0) > (ici.rev || 0)) { try { await ecrireBrut("visites", m); } catch (e) {} }
+  }
+  menageCoffre(null, false);
+}
+/* Première ouverture de la version 8 : les visites des 3 derniers jours pas encore envoyées entrent tout de suite dans les sécurités
+   (copie de secours, zip, Drive) ; les autres, déjà dans le téléphone, ont juste leur texte mis dans la copie de secours
+   (elles ne partent pas au Drive tant qu'on n'y touche pas). */
+async function premiereFois() {
+  if (lsLire("vi_v8")) return;
+  const vs = (await lireTout("visites")).sort((a, b) => b.cree - a.cree), limite = Date.now() - 3 * JOUR;
+  for (const v of vs) {
+    if (v.rev) continue;
+    if (!v.envoye && v.cree > limite) await ecrire("visites", v); else doubler(v);
+  }
+  try { localStorage.setItem("vi_v8", "1"); } catch (e) {}
+}
+
+/* --- Où en sont la sauvegarde et l'envoi de chaque visite (noté à part, jamais dans la visite) ---
+   up : photos déjà au Drive ; relRev : numéro d'enregistrement de la visite quand le Drive a été mis à jour ; url : son dossier du Drive ;
+   sp : photos déjà mises dans un zip ; sv : numéro d'enregistrement au dernier zip ; st : heure du dernier zip */
+const etats = {};
+function etatDe(id) {
+  if (etats[id]) return etats[id];
+  let e = null; try { e = JSON.parse(lsLire(PE + id)); } catch (x) {}
+  if (!e || typeof e !== "object" || Array.isArray(e)) e = {};
+  e.up = e.up && typeof e.up === "object" ? e.up : {};
+  e.sp = e.sp && typeof e.sp === "object" ? e.sp : {};
+  return (etats[id] = e);
+}
+function noterEtat(id) { try { localStorage.setItem(PE + id, JSON.stringify(etats[id])); } catch (x) {} }
+
+/* --- 2. Sauvegarde zip dans Téléchargements --- */
+const INTERVALLE_SAUV = 10 * 60 * 1000;
+const CRC = (() => { const t = new Uint32Array(256); for (let n = 0; n < 256; n++) { let c = n; for (let k = 0; k < 8; k++) c = c & 1 ? 0xEDB88320 ^ (c >>> 1) : c >>> 1; t[n] = c >>> 0; } return t; })();
+function crc32(u) { let c = 0xFFFFFFFF; for (let i = 0; i < u.length; i++) c = CRC[(c ^ u[i]) & 255] ^ (c >>> 8); return (c ^ 0xFFFFFFFF) >>> 0; }
+function heureDos(d) { return { t: (d.getHours() << 11) | (d.getMinutes() << 5) | (d.getSeconds() >> 1), j: ((Math.max(1980, d.getFullYear()) - 1980) << 9) | ((d.getMonth() + 1) << 5) | d.getDate() }; }
+// zip « stocké » (les photos JPEG sont déjà compressées) : il s'ouvre partout, et l'appli sait le relire
+async function fairZip(fs) {
+  const enc = new TextEncoder(), parts = [], cen = [], h = heureDos(new Date());
+  let off = 0;
+  for (const f of fs) {
+    const nom = enc.encode(f.nom), data = typeof f.d === "string" ? enc.encode(f.d) : new Uint8Array(await f.d.arrayBuffer()), crc = crc32(data);
+    const l = new DataView(new ArrayBuffer(30));
+    l.setUint32(0, 0x04034b50, true); l.setUint16(4, 20, true); l.setUint16(6, 0x0800, true); l.setUint16(10, h.t, true); l.setUint16(12, h.j, true);
+    l.setUint32(14, crc, true); l.setUint32(18, data.length, true); l.setUint32(22, data.length, true); l.setUint16(26, nom.length, true);
+    parts.push(l.buffer, nom, data);
+    const c = new DataView(new ArrayBuffer(46));
+    c.setUint32(0, 0x02014b50, true); c.setUint16(4, 20, true); c.setUint16(6, 20, true); c.setUint16(8, 0x0800, true); c.setUint16(12, h.t, true); c.setUint16(14, h.j, true);
+    c.setUint32(16, crc, true); c.setUint32(20, data.length, true); c.setUint32(24, data.length, true); c.setUint16(28, nom.length, true); c.setUint32(42, off, true);
+    cen.push(c.buffer, nom);
+    off += 30 + nom.length + data.length;
+  }
+  const taille = cen.reduce((a, p) => a + p.byteLength, 0), e = new DataView(new ArrayBuffer(22));
+  e.setUint32(0, 0x06054b50, true); e.setUint16(8, fs.length, true); e.setUint16(10, fs.length, true); e.setUint32(12, taille, true); e.setUint32(16, off, true);
+  return new Blob([...parts, ...cen, e.buffer], { type: "application/zip" });
+}
+async function lireZip(blob) {
+  const base = Math.max(0, blob.size - 65558), fin = new DataView(await blob.slice(base).arrayBuffer());
+  let e = -1;
+  for (let i = fin.byteLength - 22; i >= 0; i--) if (fin.getUint32(i, true) === 0x06054b50) { e = i; break; }
+  if (e < 0) throw new Error("zip");
+  const nb = fin.getUint16(e + 10, true), tc = fin.getUint32(e + 12, true), oc = fin.getUint32(e + 16, true);
+  const cd = new DataView(await blob.slice(oc, oc + tc).arrayBuffer()), dec = new TextDecoder(), out = {};
+  let q = 0;
+  for (let k = 0; k < nb; k++) {
+    if (cd.getUint32(q, true) !== 0x02014b50) throw new Error("zip");
+    const meth = cd.getUint16(q + 10, true), tz = cd.getUint32(q + 20, true), nl = cd.getUint16(q + 28, true), xl = cd.getUint16(q + 30, true), cl = cd.getUint16(q + 32, true), lo = cd.getUint32(q + 42, true);
+    const nom = dec.decode(new Uint8Array(cd.buffer, q + 46, nl)), lh = new DataView(await blob.slice(lo, lo + 30).arrayBuffer()), deb = lo + 30 + lh.getUint16(26, true) + lh.getUint16(28, true);
+    if (meth === 0) out[nom] = blob.slice(deb, deb + tz);
+    else if (meth === 8 && typeof DecompressionStream !== "undefined") out[nom] = await new Response(blob.slice(deb, deb + tz).stream().pipeThrough(new DecompressionStream("deflate-raw"))).blob();
+    q += 46 + nl + xl + cl;
+  }
+  return out;
+}
+const propre = t => String(t).replace(/[\\/:*?"<>|]/g, " ").replace(/\s+/g, " ").trim();
+function nomZip(v) { const d = new Date(); return propre(`Visite ${v.dossier} sauvegarde ${isoDe(d)} ${z2(d.getHours())}h${z2(d.getMinutes())}`) + ".zip"; }
+function telecharger(b, nom) {
+  const u = URL.createObjectURL(b), a = document.createElement("a");
+  a.href = u; a.download = nom;
+  document.body.appendChild(a); a.click(); a.remove();
+  setTimeout(() => URL.revokeObjectURL(u), 120000);
+}
+let sauvEnCours = false;
+const aSauverDepuis = {};
+/* Un zip dans Téléchargements : Dictée.txt (le texte de « Envoyer à Claude »), visite.json (pour reprendre la visite dans l'appli) et les photos.
+   Sauvegarde toute seule : le texte en entier à chaque fois, et seulement les photos qui ne sont pas déjà dans un zip d'avant (fichiers légers).
+   Bouton « Sauvegarder dans le téléphone » : tout, dans un seul fichier. */
+async function sauvegarder(id, auto, complet) {
+  if (sauvEnCours) return false;
+  sauvEnCours = true;
+  try {
+    await travail;
+    const v = await lire("visites", id);
+    if (!v || !aContenu(v)) { if (!auto) toast("Rien à sauvegarder pour l'instant"); return false; }
+    const e = etatDe(id), liste = [];
+    const lirePhoto = async pid => (!complet && e.sp[pid]) ? { blob: null } : ((await lire("photos", pid)) || null);
+    const { texte } = await (estAudit(v) ? preparerAudit(v, liste, lirePhoto) : preparer(v, liste, lirePhoto));
+    const noms = {}, dedans = liste.filter(x => x.blob);
+    liste.forEach(x => { noms[x.id] = x.nom; });
+    const fs = [{ nom: "Dictée.txt", d: texte },
+      { nom: "visite.json", d: JSON.stringify({ appli: "Visite hors réseau", version: VERSION, sauvegarde: new Date().toISOString(), photos: noms, dedans: dedans.map(x => x.id), visite: v }) }];
+    dedans.forEach(x => fs.push({ nom: x.nom, d: x.blob }));
+    const nom = nomZip(v);
+    telecharger(await fairZip(fs), nom);
+    dedans.forEach(x => { e.sp[x.id] = 1; });
+    e.sv = v.rev; e.st = Date.now(); noterEtat(id);
+    delete aSauverDepuis[id];
+    toast((auto ? "Sauvegarde automatique" : "Sauvegardé") + " dans Téléchargements : " + nom, 4500);
+    majSecurite(); verifPlace();
+    return true;
+  } catch (x) {
+    if (!auto) toast("Sauvegarde impossible : " + ((x && x.message) || "erreur"), 4500);
+    return false;
+  } finally { sauvEnCours = false; }
+}
+// Faut-il une sauvegarde ? du nouveau depuis la dernière, pas encore entier au Drive, et pas de réseau, pas de Drive ou Drive en erreur
+function besoinSauv(v) {
+  if (!aProteger(v)) return false;
+  const e = etatDe(v.id);
+  if (e.sv === v.rev || (drive && e.relRev === v.rev)) return false;
+  return navigator.onLine === false || !drive || !!dErr;
+}
+// À « Terminé » : la fin de la dictée part tout de suite dans un zip (pas plus d'un toutes les 3 minutes)
+async function pointSauvegarde(id) {
+  if (IOS || !pret) return;
+  try {
+    await travail;
+    const v = await lire("visites", id);
+    if (!v || !besoinSauv(v)) return;
+    if (Date.now() - (etatDe(id).st || 0) < 180000) return;
+    await sauvegarder(id, true, false);
+  } catch (e) {}
+}
+// Toutes les 30 secondes : relance l'envoi au Drive s'il reste quelque chose, et fait la sauvegarde des 10 minutes
+async function veiller() {
+  if (!pret) return;
+  let vs; try { vs = await lireTout("visites"); } catch (e) { return; }
+  const now = Date.now();
+  if (drive && navigator.onLine !== false && !syncing && !syncT && vs.some(v => aProteger(v) && etatDe(v.id).relRev !== v.rev)) planifier(0);
+  if (IOS || sauvEnCours) return;   // iPhone : pas de téléchargement tout seul, le bouton « Sauvegarder dans le téléphone » reste
+  for (const v of vs) {
+    if (!besoinSauv(v)) { delete aSauverDepuis[v.id]; continue; }
+    if (!aSauverDepuis[v.id]) aSauverDepuis[v.id] = Math.min(now, v.maj || now);
+    if (now - aSauverDepuis[v.id] >= INTERVALLE_SAUV) { await sauvegarder(v.id, true, false); break; }
+  }
+}
+
+/* --- Reprendre une sauvegarde : un ou plusieurs zips ; rien n'est jamais écrasé --- */
+const empreinte = v => JSON.stringify([v.dossier, (v.plans || []).map(p => [p.id, p.nom]), (v.pieces || []).map(p => [p.id, p.nom, p.texte, p.photos, p.genre || "", p.cle || ""]), v.questions || null, v.typeMaison || ""]);
+async function rangerPhoto(id, b, plan) {
+  const blob = new Blob([b], { type: "image/jpeg" });
+  const mini = await reduire(blob, plan ? 700 : 360, plan ? 0.75 : 0.7);
+  await ecrireBrut("photos", { id, blob, mini });
+}
+async function reprendreSauvegardes(fichiers) {
+  const groupes = {};
+  for (const f of fichiers) {
+    try {
+      const z = await lireZip(f), o = JSON.parse(await z["visite.json"].text()), v = o && o.visite;
+      if (!v || typeof v.id !== "string" || !Array.isArray(v.pieces)) throw new Error("x");
+      v.plans = Array.isArray(v.plans) ? v.plans : [];
+      (groupes[v.id] = groupes[v.id] || []).push({ o, z });
+    } catch (e) {}
+  }
+  const ids = Object.keys(groupes);
+  if (!ids.length) { toast("Ce fichier n'est pas une sauvegarde de l'appli Visite", 4500); return; }
+  toast("Reprise de la sauvegarde…", 60000);
+  await travail;
+  const bilan = [];
+  for (const id of ids) {
+    // le zip le plus récent donne le texte ; les photos sont prises dans tous les zips choisis
+    const g = groupes[id].sort((a, b) => String(b.o.sauvegarde).localeCompare(String(a.o.sauvegarde)));
+    const base = g[0].o.visite, quand = new Date(g[0].o.sauvegarde);
+    const blobDe = pid => { for (const x of g) { const nom = (x.o.photos || {})[pid]; if (nom && x.z[nom]) return x.z[nom]; } return null; };
+    const ici = await lire("visites", id);
+    let remises = 0, manque = 0;
+    if (!ici) {
+      for (const r of refsDe(base)) {
+        if (await lire("photos", r.id)) continue;
+        const b = blobDe(r.id);
+        if (b) { await rangerPhoto(r.id, b, r.plan); remises++; } else manque++;
+      }
+      await ecrireBrut("visites", base); doubler(base);
+      bilan.push(`« ${base.dossier} » est revenue dans l'appli${remises ? ` avec ${remises} photo(s)` : ""}${manque ? `. Il manque ${manque} photo(s) : reprends aussi les sauvegardes d'avant de cette visite` : ""}.`);
+      continue;
+    }
+    // la visite est déjà dans l'appli : ses photos manquantes sont remises, son texte n'est pas touché
+    for (const r of refsDe(ici)) {
+      if (await lire("photos", r.id)) continue;
+      const b = blobDe(r.id);
+      if (b) { await rangerPhoto(r.id, b, r.plan); remises++; }
+    }
+    // des photos sont revenues : l'envoi au Drive repasse sur cette visite, pour envoyer celles qui n'y étaient pas
+    if (remises) { const e = etatDe(id); e.abs = {}; delete e.relRev; noterEtat(id); }
+    if (empreinte(base) === empreinte(ici)) {
+      bilan.push(`« ${ici.dossier} » est déjà dans l'appli, identique à la sauvegarde${remises ? ` ; ${remises} photo(s) manquante(s) remise(s)` : ""}.`);
+      continue;
+    }
+    // une sauvegarde plus ancienne qui a servi à remettre des photos : la visite de l'appli, plus récente, reste telle quelle
+    if (remises && (base.rev || 0) <= (ici.rev || 0)) {
+      bilan.push(`« ${ici.dossier} » : ${remises} photo(s) manquante(s) remise(s) ; le texte de l'appli, plus récent que la sauvegarde, n'est pas touché.`);
+      continue;
+    }
+    // sinon le contenu n'est pas le même : la sauvegarde revient à côté, en copie
+    const c = JSON.parse(JSON.stringify(base)), corres = {};
+    c.id = nouvelId(); c.rev = 0; delete c.envoye;
+    c.dossier = `${base.dossier} (sauvegarde ${isNaN(quand) ? "" : quand.toLocaleDateString("fr-FR") + " " + hm(quand)})`.replace(" ()", "");
+    for (const r of refsDe(base)) {
+      const b = blobDe(r.id) || ((await lire("photos", r.id)) || {}).blob;
+      if (!b) { manque++; continue; }
+      corres[r.id] = nouvelId() + (Object.keys(corres).length).toString(36);
+      await rangerPhoto(corres[r.id], b, r.plan);
+    }
+    c.plans = c.plans.filter(pl => corres[pl.id]).map(pl => Object.assign({}, pl, { id: corres[pl.id] }));
+    c.pieces.forEach(p => { p.photos = (p.photos || []).filter(x => corres[x]).map(x => corres[x]); });
+    await ecrire("visites", c);
+    bilan.push(`« ${base.dossier} » n'est pas la même dans l'appli et dans la sauvegarde : la sauvegarde est revenue à côté, sous le nom « ${c.dossier} »${remises ? ` ; ${remises} photo(s) manquante(s) remise(s) dans la visite de l'appli` : ""}${manque ? ` ; ${manque} photo(s) introuvable(s)` : ""}.`);
+  }
+  noteReprise = bilan.join(" ");
+  toast("Sauvegarde reprise", 3000);
+  if (etatActuel().e === "visites" || !visite) ecranVisites(); else majSecurite();
+  planifier(1500);
+}
+document.getElementById("zipIn").onchange = e => {
+  const fs = [...e.target.files];
+  e.target.value = "";
+  if (fs.length) reprendreSauvegardes(fs).catch(() => toast("Reprise impossible : dis-le à Claude", 5000));
+};
+
+/* --- 3. Envoi au Drive : tout seul, dès qu'il y a du réseau ---
+   Même script Google que l'appli Pathologies (dossier « Pathologies audit » du Drive), mêmes messages :
+   chaque photo part une fois, puis le relevé (Relevé.txt à jour, photos renommées, photos retirées de l'appli mises à la corbeille du Drive).
+   L'adresse du script et la clé sont celles que l'appli Pathologies garde dans ce téléphone (« pa_drive ») : jamais sur GitHub. */
+const OKURL = /^https:\/\/script\.google\.com\/macros\/s\/[\w-]{20,}\/exec$/;
+const okUrl = u => typeof u === "string" && (OKURL.test(u) || (location.hostname === "localhost" && /^http:\/\/127\.0\.0\.1:\d+\/macros\/s\/\w+\/exec$/.test(u)));
+let drive = null, syncing = false, again = false, syncT = null, attenteDepuis = 0, essai = 0, dErr = "", dCode = "";
+const DELAI_TEXTE = 45000;   // le texte seul ne part pas plus d'une fois toutes les 45 secondes ; une photo part tout de suite
+function chargerDrive() {
+  let d = null; try { d = JSON.parse(lsLire("pa_drive")); } catch (e) {}
+  drive = d && okUrl(d.u) && typeof d.k === "string" ? { u: d.u, k: d.k } : null;
+  return drive;
+}
+function poserDrive(o) { drive = { u: o.u, k: o.k }; try { localStorage.setItem("pa_drive", JSON.stringify(drive)); } catch (e) {} }
+/* Activation dans cette appli (si elle n'est pas déjà faite dans Pathologies) : la clé seule, ou le lien complet.
+   L'adresse du script Google est ici chiffrée avec la clé (AES-GCM), illisible sans elle ; la clé n'est jamais ici. */
+const INVIS = /[­͏؜ᅟᅠ឴឵᠋-᠏​-‏‪-‮⁠-⁯ㅤ︀-️﻿ﾠ]/g;
+function sansInvisibles(txt) { let s = String(txt || ""); try { s = s.normalize("NFKC"); } catch (e) {} return s.replace(INVIS, ""); }
+function decodeJeton(t) {
+  for (let n = t.length; n >= 16; n--) {
+    if (n % 4 === 1) continue;
+    try {
+      const b = t.slice(0, n).replace(/-/g, "+").replace(/_/g, "/"), o = JSON.parse(atob(b + "==".slice(0, (4 - n % 4) % 4)));
+      if (o && okUrl(o.u) && typeof o.k === "string" && o.k.length >= 20) return o;
+    } catch (e) {}
+  }
+  return null;
+}
+function lireLien(txt) {
+  const s = sansInvisibles(txt).replace(/%([0-9a-f]{2})/gi, (x, h) => String.fromCharCode(parseInt(h, 16))).replace(/[\s\\]+/g, "");
+  const jetons = [], re = /lien=([A-Za-z0-9_\-+\/]+)/gi, re2 = /eyJ[A-Za-z0-9_\-+\/]{20,}/g;
+  let m;
+  while ((m = re.exec(s))) jetons.push(m[1]);
+  while ((m = re2.exec(s))) jetons.push(m[0]);
+  for (const t of jetons) { const o = decodeJeton(t); if (o) { poserDrive(o); return true; } }
+  if (jetons.some(t => t.length >= 180)) return "bad";
+  return /lien/i.test(s) || jetons.length ? "coupe" : false;
+}
+const ADR = { n: 40, iv: "KamuBPtIrSmJ2lnC", c: "bI+1ZIkM/WgVSb62LsMphVLDfxM3MqBBpzoMavM4ECDfepsY5j7oQuj0PNvlElf+e1HVsASj4FGH8iiy2oca33/ApBjluIiqVm0t8zvosubklmlWMgwvhZMWD5S6s+WTg+DFKv5YCR4nlW1eahaZzskVySGpIOa+A+Evli6YtBvYgg==" };
+const octets = b => Uint8Array.from(atob(b), x => x.charCodeAt(0));
+async function adresseDeCle(k) {
+  try {
+    const h = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(k)), cle = await crypto.subtle.importKey("raw", h, { name: "AES-GCM" }, false, ["decrypt"]);
+    const u = new TextDecoder().decode(await crypto.subtle.decrypt({ name: "AES-GCM", iv: octets(ADR.iv) }, cle, octets(ADR.c)));
+    return okUrl(u) ? u : null;
+  } catch (e) { return null; }
+}
+async function lireTexte(txt) {
+  const r = lireLien(txt);
+  if (r === true) return true;
+  const cand = [];
+  (sansInvisibles(txt).match(/[A-Za-z0-9]{40,80}/g) || []).forEach(x => { for (let i = 0; i + ADR.n <= x.length; i++) cand.push(x.substr(i, ADR.n)); });
+  const essais = [...new Set(cand)].slice(0, 200);
+  for (const k of essais) { const u = await adresseDeCle(k); if (u) { poserDrive({ u, k }); return true; } }
+  return r === false && essais.length ? "cle" : r;
+}
+/* La clé est aussi gardée par le gestionnaire de mots de passe de Google, sous le même nom que dans Pathologies :
+   si le téléphone vide la mémoire de l'appli, elle revient toute seule (ou en un toucher). */
+const ID_CLE = "Envoi Drive Pathologies";
+const gestionnaireOk = () => typeof window.PasswordCredential === "function" && !!(navigator.credentials && navigator.credentials.store && navigator.credentials.get);
+async function garderCle() {
+  if (!drive || !gestionnaireOk()) return false;
+  try {
+    await navigator.credentials.store(new PasswordCredential({ id: ID_CLE, name: "Appli Pathologies : envoi au Drive", password: btoa(JSON.stringify({ u: drive.u, k: drive.k })) }));
+    try { localStorage.setItem("pa_cle_gardee", "1"); } catch (e) {}
+    return true;
+  } catch (e) { return false; }
+}
+async function reprendreCle(interactif) {
+  if (drive) return true;
+  if (!gestionnaireOk()) return false;
+  try {
+    const c = await navigator.credentials.get({ password: true, mediation: interactif ? "optional" : "silent" });
+    if (c && c.password && (await lireTexte(c.password)) === true) {
+      try { localStorage.setItem("pa_cle_gardee", "1"); } catch (e) {}
+      essai = 0; dErr = ""; dCode = ""; majSecurite(); planifier(1000);
+      toast("Envoi au Drive reconnecté tout seul", 3500);
+      return true;
+    }
+  } catch (e) {}
+  return false;
+}
+const enB64 = b => new Promise((res, rej) => { const r = new FileReader(); r.onload = () => res(String(r.result).split(",")[1] || ""); r.onerror = () => rej({ code: "lecture" }); r.readAsDataURL(b); });
+async function poste(o, ms) {
+  const ctl = new AbortController(), t = setTimeout(() => ctl.abort(), ms || 90000);
+  let r, txt;
+  try { r = await fetch(drive.u, { method: "POST", body: JSON.stringify(Object.assign({ k: drive.k }, o)), signal: ctl.signal, cache: "no-store", credentials: "omit", redirect: "follow" }); txt = await r.text(); }
+  catch (e) { throw { code: "reseau" }; } finally { clearTimeout(t); }
+  let j = null; try { j = JSON.parse(txt); } catch (e) {}
+  if (!j) throw { code: "reponse" };
+  if (!j.ok) throw { code: j.err || "refus" };
+  return j;
+}
+const msgErr = e => ({ reseau: "Le Drive ne répond pas (réseau faible ?).", cle: "Clé du Drive refusée.", reponse: "Réponse inattendue du Drive.", lecture: "Photo illisible sur le téléphone.", taille: "Photo trop lourde pour le Drive." })[e && e.code] || "Le Drive a refusé l'envoi (" + String((e && e.code) || "erreur").slice(0, 60) + ").";
+// L'envoi part quelques secondes après le dernier changement, et au plus tard 20 secondes après le premier
+function planifier(ms) {
+  if (!drive || !pret) return;
+  const now = Date.now();
+  if (!attenteDepuis) attenteDepuis = now;
+  clearTimeout(syncT);
+  syncT = setTimeout(sync, Math.max(0, Math.min(ms, attenteDepuis + 20000 - now)));
+}
+function apresEcriture() { try { planifier(4000); majSecurite(); } catch (e) {} }
+const nomDossierDrive = v => `${isoDe(new Date(v.cree))} ${estAudit(v) ? "Ancien audit" : "Amiante-plomb"} ${v.dossier}`;
+// Envoie les photos d'une visite puis son relevé ; rend true si le Drive signale des photos à renvoyer
+async function envoyerVisite(v) {
+  const e = etatDe(v.id), liste = [];
+  // une photo déjà au Drive n'est pas relue dans le téléphone ; une photo introuvable est nommée dans le relevé, sans être envoyée
+  const lirePhoto = async pid => e.up[pid] ? { blob: null } : ((await lire("photos", pid)) || { blob: null });
+  const { texte } = await (estAudit(v) ? preparerAudit(v, liste, lirePhoto) : preparer(v, liste, lirePhoto));
+  const vid = "va" + v.id, dn = nomDossierDrive(v);
+  for (const x of liste) {
+    if (e.up[x.id] || !x.blob) continue;
+    const b64 = await enB64(x.blob);
+    await poste({ a: "photo", v: vid, dn, f: "f" + x.id, nf: x.nom, b64 });
+    e.up[x.id] = 1; noterEtat(v.id); dErr = ""; majSecurite();
+  }
+  const absentes = liste.filter(x => !x.blob && !e.up[x.id]), n = new Date();
+  e.abs = {}; absentes.forEach(x => { e.abs[x.id] = 1; });
+  const corps = `Visite ${estAudit(v) ? "d'audit (ancienne version de l'appli Visite)" : "amiante / plomb"} relevée avec l'appli Visite, dossier ${v.dossier}, le ${new Date(v.cree).toLocaleDateString("fr-FR")}.\n`
+    + `${liste.length - absentes.length} photo(s) dans ce dossier du Drive, plan compris : les noms cités dans le texte sont ceux des fichiers.\n`
+    + (absentes.length ? `ATTENTION : ${absentes.length} photo(s) introuvable(s) dans le téléphone, donc absente(s) de ce dossier : ${absentes.map(x => x.nom).join(", ")}\n` : "")
+    + `\n${texte}\n\nMis à jour le ${n.toLocaleDateString("fr-FR")} à ${hm(n)}.`;
+  // toutes les photos de la visite sont citées : le Drive ne met à la corbeille que celles qui ont été retirées de la visite
+  const r = await poste({ a: "releve", v: vid, dn, texte: corps, photos: liste.map(x => ({ f: "f" + x.id, nf: x.nom })) });
+  if (r.dossier) e.url = String(r.dossier);
+  const manq = (r.manquantes || []).map(f => String(f).slice(1));
+  // photos que le Drive n'a plus alors qu'elles étaient parties : elles sont renvoyées
+  const aRenvoyer = manq.filter(id => e.up[id]);
+  if (aRenvoyer.length) { aRenvoyer.forEach(id => { delete e.up[id]; }); noterEtat(v.id); return true; }
+  // photos que le Drive a déjà alors que ce téléphone ne le savait plus (mémoire vidée, puis visite reprise) : c'est noté, et le relevé est refait
+  const apprises = absentes.filter(x => !manq.includes(x.id));
+  if (apprises.length) { apprises.forEach(x => { e.up[x.id] = 1; delete e.abs[x.id]; }); noterEtat(v.id); return true; }
+  e.relRev = v.rev; e.relT = Date.now(); noterEtat(v.id);
+  return false;
+}
+async function sync(tour) {
+  tour = typeof tour === "number" ? tour : 0;
+  clearTimeout(syncT); syncT = null; attenteDepuis = 0;
+  if (!drive || !pret) return;
+  if (syncing) { again = true; return; }
+  if (navigator.onLine === false) { majSecurite(); return; }
+  syncing = true; again = false;
+  let err = null, manque = false, plusTard = Infinity;
+  majSecurite();
+  try {
+    await travail;
+    const vs = (await lireTout("visites")).filter(v => aProteger(v) && etatDe(v.id).relRev !== v.rev);
+    for (const v of vs) {
+      const e = etatDe(v.id);
+      const photos = refsDe(v).some(r => !e.up[r.id] && !(e.abs && e.abs[r.id]));
+      const attente = (e.relT || 0) + DELAI_TEXTE - Date.now();
+      if (!photos && attente > 0) { plusTard = Math.min(plusTard, attente); continue; }
+      if (await envoyerVisite(v)) manque = true;
+    }
+    essai = 0; dErr = ""; dCode = "";
+  } catch (x) { err = x || {}; essai++; dErr = msgErr(err); dCode = err.code || ""; }
+  syncing = false;
+  if (!err && manque && tour < 2) return sync(tour + 1);
+  majSecurite();
+  if (err) { if (err.code !== "cle") syncT = setTimeout(sync, Math.min(300000, 15000 * Math.pow(2, Math.min(essai, 5) - 1))); again = false; return; }
+  if (again) { again = false; planifier(1000); }
+  else if (plusTard < Infinity) syncT = setTimeout(sync, plusTard + 300);
+}
+async function testDrive() {
+  if (!drive || navigator.onLine === false) return;
+  try { await poste({ a: "test" }, 30000); }
+  catch (e) { if (e && e.code === "cle") { dCode = "cle"; dErr = msgErr(e); majSecurite(); } }
+}
+
+/* --- Ce que l'appli affiche : où en est la visite, et les alertes rouges de l'accueil --- */
+function texteSecu(v) {
+  if (basePanne) return { t: "Le téléphone n'enregistre plus dans la base des visites : la dictée reste gardée dans la copie de secours. Ferme l'appli et rouvre-la par son icône.", c: "souci" };
+  if (!aProteger(v)) return null;
+  const e = etatDe(v.id);
+  const sauv = e.st ? (e.sv === v.rev ? "Sauvegarde dans Téléchargements à " + hm(e.st) + "." : "Dernière sauvegarde dans Téléchargements à " + hm(e.st) + ".") : "";
+  if (drive) {
+    const introuvables = e.abs ? Object.keys(e.abs).length : 0;
+    if (e.relRev === v.rev) return introuvables ? { t: "Dans ton Drive, sauf " + introuvables + " photo(s) introuvable(s) dans le téléphone.", c: "souci" } : { t: "Tout est dans ton Drive ✓", c: "bon" };
+    if (navigator.onLine === false) return { t: "Pas de réseau : ça partira tout seul dans ton Drive. " + (sauv || (IOS ? "" : "Une sauvegarde se met dans Téléchargements toutes les 10 minutes.")), c: "" };
+    if (dErr) return { t: dErr + " " + (sauv || (IOS ? "" : "Une sauvegarde se met dans Téléchargements toutes les 10 minutes.")), c: "souci" };
+    return { t: syncing ? "Envoi au Drive en cours…" : "Envoi au Drive dans moins d'une minute…", c: "" };
+  }
+  return { t: sauv || (IOS ? "Pas encore de sauvegarde hors de l'appli : bouton « Sauvegarder dans le téléphone »." : "Sauvegarde dans Téléchargements dans moins de 10 minutes."), c: "" };
+}
+function suffixeSecu(v) {
+  if (!aProteger(v)) return "";
+  const e = etatDe(v.id);
+  if (drive && e.relRev === v.rev) return " - au Drive ✓";
+  if (e.sv === v.rev) return " - sauvegardée";
+  return "";
+}
+function majSecurite() {
+  try {
+    const el = document.getElementById("etatSecu");
+    if (el) { const r = visite ? texteSecu(visite) : null; el.textContent = r ? r.t : ""; el.className = "secu" + (r && r.c ? " " + r.c : ""); }
+    const ld = document.getElementById("lienDrive");
+    if (ld) {
+      const e = visite ? etatDe(visite.id) : null;
+      const h = drive && e && e.url && /^https:\/\/drive\.google\.com\//.test(e.url) ? `<a class="lien" href="${esc(e.url)}" target="_blank" rel="noopener">Voir le dossier dans le Drive</a>` : "";
+      if (ld._h !== h) { ld._h = h; ld.innerHTML = h; }
+    }
+    majVeille();
+  } catch (e) {}
+}
+let cleOuverte = false, essaiCle = null;
+function majVeille() {
+  const info = document.getElementById("infoSecu");
+  if (info) info.textContent = drive
+    ? "Avec du réseau, chaque visite part aussi toute seule dans ton Drive ; sans réseau, une sauvegarde se met dans Téléchargements toutes les 10 minutes."
+    : (IOS ? "" : "Une sauvegarde se met aussi dans Téléchargements toutes les 10 minutes.");
+  const el = document.getElementById("veille");
+  if (!el) return;
+  const t = [];
+  if (noteReprise) t.push(`<div class="info"><b>Sauvegarde reprise.</b> ${esc(noteReprise)}</div>`);
+  if (retrouvees.length) t.push(`<div class="info"><b>${retrouvees.length} visite(s) retrouvée(s) grâce à la copie de secours :</b> ${esc(retrouvees.join(", "))}. Le texte est revenu. S'il manque des photos : « Reprendre une sauvegarde », ou le dossier Téléchargements.</div>`);
+  if (!drive || dCode === "cle") t.push(`<div class="veille"><b>${drive ? "Clé du Drive refusée" : "Envoi au Drive pas activé"} :</b> tes visites restent seulement dans ce téléphone.<button class="btn" id="activerDrive">${drive ? "Recoller la clé" : "Activer l'envoi au Drive"}</button>${cleOuverte ? `<input type="text" id="cleAct" placeholder="Colle ici la clé d'activation envoyée par Claude" autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false"><div class="secu souci" id="cleMsg"></div>` : ""}</div>`);
+  if (protege === false && !IOS) t.push(`<div class="veille"><b>Mémoire de l'appli pas protégée :</b> le téléphone peut la vider. Ouvre toujours l'appli par son icône et garde de la place libre sur le téléphone.</div>`);
+  if (libre != null && libre < 1e9) t.push(`<div class="veille"><b>Presque plus de place sur le téléphone :</b> il reste environ ${mo(libre)} pour l'appli. Libère de la place (photos, vidéos, applis), sinon le téléphone peut vider la mémoire de l'appli.</div>`);
+  const h = t.join("");
+  if (el._h === h) return;
+  el._h = h; el.innerHTML = h;
+  const b = document.getElementById("activerDrive");
+  if (b) b.onclick = ouvrirActivation;
+  const c = document.getElementById("cleAct");
+  if (c) { c.oninput = () => essaiActivation(false); try { c.focus(); } catch (e) {} }
+}
+async function ouvrirActivation() {
+  if (cleOuverte) return essaiActivation(true);
+  // la clé gardée dans Google revient en un toucher ; si rien ne vient au bout de 3 secondes, la case pour coller la clé s'ouvre
+  if (!drive && await Promise.race([reprendreCle(true), new Promise(r => setTimeout(() => r(false), 3000))])) return;
+  if (drive && dCode !== "cle") return;
+  cleOuverte = true; majVeille();
+}
+async function essaiActivation(dire) {
+  const el = document.getElementById("cleAct");
+  if (!el) return;
+  const val = el.value, dit = t => { const m = document.getElementById("cleMsg"); if (m) m.textContent = t; };
+  if (!val.trim()) { if (dire) dit("Colle d'abord la clé envoyée par Claude."); return; }
+  if (!essaiCle || essaiCle.v !== val) essaiCle = { v: val, p: lireTexte(val) };
+  const r = await essaiCle.p;
+  if (r === true) {
+    cleOuverte = false; essaiCle = null; essai = 0; dErr = ""; dCode = "";
+    garderCle(); majSecurite();
+    toast("Envoi au Drive activé : tes visites partent toutes seules dès qu'il y a du réseau", 5000);
+    testDrive(); planifier(1500);
+    return;
+  }
+  if (dire || val.trim().length >= 40) dit(({ coupe: "Lien coupé au copier : copie plutôt la clé envoyée par Claude.", bad: "Lien illisible : copie plutôt la clé envoyée par Claude.", cle: "Clé incorrecte : recopie-la depuis Claude." })[r] || "Ce n'est ni la clé ni le lien d'activation.");
+}
+async function verifierProtection() {
+  try {
+    if (!navigator.storage || !navigator.storage.persisted) return;
+    let p = await navigator.storage.persisted();
+    if (!p && navigator.storage.persist) p = await navigator.storage.persist();
+    protege = !!p;
+  } catch (e) {}
+  majVeille();
+}
+function verifPlace() {
+  try {
+    if (!navigator.storage || !navigator.storage.estimate) return;
+    navigator.storage.estimate().then(e => { if (!e || e.quota == null) return; libre = Math.max(0, e.quota - (e.usage || 0)); majVeille(); }).catch(() => {});
+  } catch (e) {}
+}
+function demarrerSecurites() {
+  chargerDrive();
+  // ce qui était noté pour des visites supprimées est retiré
+  lireTout("visites").then(vs => {
+    const la = {}; vs.forEach(v => { la[v.id] = 1; });
+    lsCles(PE).forEach(k => { if (!la[k.slice(PE.length)]) { try { localStorage.removeItem(k); } catch (e) {} } });
+  }).catch(() => {});
+  verifierProtection(); verifPlace();
+  if (!drive) reprendreCle(false);
+  setInterval(veiller, 30000); setInterval(verifPlace, 300000);
+  window.addEventListener("online", () => { essai = 0; dErr = ""; majSecurite(); planifier(300); });
+  window.addEventListener("offline", () => majSecurite());
+  // l'envoi au Drive vient d'être activé (ou changé) dans l'appli Pathologies, ouverte à côté
+  window.addEventListener("storage", e => { if (e.key === "pa_drive") { chargerDrive(); essai = 0; dErr = ""; dCode = ""; majSecurite(); planifier(1000); } });
+  document.addEventListener("visibilitychange", () => { if (document.visibilityState === "visible") { chargerDrive(); majSecurite(); planifier(800); } });
+  majSecurite(); planifier(1500);
+}
+
 /* ---------- Démarrage : on revient là où on en était ---------- */
 ouvrirBase().then(async () => {
-  try { if (navigator.storage && navigator.storage.persist) await navigator.storage.persist(); } catch (e) {}
+  // Version 8 : d'abord la copie de secours (ce qui manque dans la base est repris), puis les sécurités ; rien ici ne peut bloquer l'ouverture
+  try { await rapprocher(); } catch (e) {}
+  try { await premiereFois(); } catch (e) {}
+  pret = true;
+  try { demarrerSecurites(); } catch (e) {}
   let depart = { e: "visites", n: 0 };
   try { if (history.state && history.state.e) depart = history.state; else history.replaceState(depart, ""); }
   catch (e) { historiqueOk = false; }
